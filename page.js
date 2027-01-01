@@ -48,21 +48,67 @@ function progress(v){
  $('progress').textContent=n<85?'正在载入音乐与场景':'正在准备首个场景，请稍候';
 }
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
+const received=new Map();
+let engine=0,expected=0,lastWatch=0;
+function downloadProgress(file,n){
+ if(fatal||ready)return;
+ if(file)received.set(file,n);
+ if(!expected)expected=cfg.audio[1]+cfg.chunks.reduce((a,item)=>a+item[1],0);
+ const bytes=Array.from(received.values()).reduce((a,z)=>a+z,0);
+ const v=.01+.84*bytes/expected+.14*engine;
+ const now=performance.now();
+ if(Math.round(v*99)>old||now-lastWatch>2000){lastWatch=now;progress(v)}
+}
+// Reset the timeout when the response is moving. Keep a partial download for
+// the next request when the host supports byte ranges, and always check its hash.
 async function partBytes([file,size,sha]){
- let error;
+ const data=new Uint8Array(size);
+ let used=0,error;
  for(let i=0;i<3;i++){
-  const abort=new AbortController(), timeout=setTimeout(()=>abort.abort(),55000);
-  try{
-    const res=await fetch(file,{credentials:'same-origin',signal:abort.signal,cache:i?'reload':'default'});
-    if(!res.ok)throw Error('HTTP '+res.status);
-    const data=new Uint8Array(await res.arrayBuffer());
-    if(data.length!==size)throw Error('下载不完整');
-    if(crypto.subtle){
-      const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',data)),n=>n.toString(16).padStart(2,'0')).join('');
-      if(hash!==sha)throw Error('数据错误');
-    }
-    return data;
-  }catch(e){error=e;await delay((i+1)*450)}finally{clearTimeout(timeout)}
+   const abort=new AbortController();
+   let timeout;
+   const alive=()=>{
+     clearTimeout(timeout);
+     timeout=setTimeout(()=>abort.abort(),60000);
+     downloadProgress(file,used);
+   };
+   try{
+     alive();
+     const headers=used?{Range:'bytes='+used+'-'}:{};
+     const res=await fetch(file,{headers,credentials:'same-origin',signal:abort.signal,cache:i?'reload':'default'});
+     if(!res.ok){
+       if(res.status===416)used=0;
+       throw Error('HTTP '+res.status);
+     }
+     if(res.status===206){
+       if(!(res.headers.get('Content-Range')||'').startsWith('bytes '+used+'-')){
+         used=0;throw Error('分段数据不匹配');
+       }
+     }else used=0;
+     if(res.body&&res.body.getReader){
+       const reader=res.body.getReader();
+       for(;;){
+          const {done,value}=await reader.read();
+          if(done)break;
+          if(used+value.length>size){used=0;throw Error('文件大小不匹配')}
+          data.set(value,used);used+=value.length;alive();
+       }
+     }else{
+       const bytes=new Uint8Array(await res.arrayBuffer());
+       data.set(bytes,used);used+=bytes.length;alive();
+     }
+     if(used!==size)throw Error('下载不完整');
+     if(crypto.subtle){
+       const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',data)),n=>n.toString(16).padStart(2,'0')).join('');
+       if(hash!==sha){used=0;throw Error('数据错误')}
+     }
+     return data;
+   }catch(e){
+     error=e;
+     if(used>=size)used=0;
+     abort.abort();
+     if(i<2)await delay((i+1)*500);
+   }finally{clearTimeout(timeout)}
  }
  throw error;
 }
@@ -328,7 +374,7 @@ async function start(){
          dataUrl:cfg.data,frameworkUrl:cfg.framework,codeUrl:cfg.code,
          streamingAssetsUrl:'StreamingAssets',devicePixelRatio:ratio,soloFetch,
          showBanner(txt,type){if(type==='error'){console.error(txt);fail('场景初始化失败，请重试。')}else console.warn(txt)}
-       },v=>progress(.02+v*.97));
+       },v=>{engine=v;downloadProgress()});
        onReady();
     })();
     await Promise.all([music,player]);
